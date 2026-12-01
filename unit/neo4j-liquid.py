@@ -1,6 +1,5 @@
 from py2neo import Graph
 import pandas as pd
-import math
 from unit.path import Args
 
 
@@ -13,8 +12,11 @@ class KGBuilder:
     def clean_val(self, v):
         if v is None:
             return None
-        if pd.isna(v):
-            return None
+        try:
+            if pd.isna(v):
+                return None
+        except (TypeError, ValueError):
+            pass
         v = str(v).strip()
         if v in ["", "-", "--", "nan", "NaN"]:
             return None
@@ -33,165 +35,179 @@ class KGBuilder:
         self.graph.run("MATCH (n) DETACH DELETE n")
         print("Neo4j database cleared")
 
-    def insert_row(self, row, idx):
+    def build_pairs(self, components, perf_vals, sel_vals):
+        pairs = []
+        n = len(components)
 
-        component = self.clean_val(row.get("Separation_Component"))
+        if n == 0:
+            m = max(len(perf_vals), len(sel_vals))
+            for i in range(m):
+                p = perf_vals[i] if i < len(perf_vals) else None
+                s = sel_vals[i] if i < len(sel_vals) else None
+                pairs.append((None, p, s))
+            return pairs
 
-        if component and component.lower() == "water":
-            return
-
-        material = self.clean_val(row.get("Membrane_Materials"))
-        filler = self.clean_val(row.get("Fillers"))
-
-        if self.valid(filler):
-            final_material = filler
+        if len(perf_vals) == n and len(sel_vals) == n:
+            for i in range(n):
+                pairs.append((components[i], perf_vals[i], sel_vals[i]))
+        elif n == 1:
+            m = max(len(perf_vals), len(sel_vals), 1)
+            for i in range(m):
+                p = perf_vals[i] if i < len(perf_vals) else None
+                s = sel_vals[i] if i < len(sel_vals) else None
+                if p is None and s is None and i > 0:
+                    continue
+                pairs.append((components[0], p, s))
+        elif len(perf_vals) <= 1 and len(sel_vals) <= 1:
+            p = perf_vals[0] if perf_vals else None
+            s = sel_vals[0] if sel_vals else None
+            for c in components:
+                pairs.append((c, p, s))
         else:
-            final_material = material
+            m = max(len(perf_vals), len(sel_vals))
+            for i in range(max(n, m)):
+                c = components[i] if i < n else None
+                p = perf_vals[i] if i < len(perf_vals) else None
+                s = sel_vals[i] if i < len(sel_vals) else None
+                pairs.append((c, p, s))
+        return pairs
 
-        if not self.valid(final_material):
+    def insert_row(self, row, idx):
+        raw_components = self.split_vals(row.get("Separation_Component"))
+        non_water = [c for c in raw_components if c.lower() != "water"]
+        if raw_components and not non_water:
+            return  
+        components = non_water
+
+        materials = []
+        seen = set()
+        for mat in self.split_vals(row.get("Membrane_Materials")) + self.split_vals(row.get("Fillers")):
+            if mat not in seen:
+                seen.add(mat)
+                materials.append(mat)
+
+        if not materials:
             return
+
+        tech = self.clean_val(row.get("Separation_Technology"))
 
         temp = self.clean_val(row.get("Temperature"))
         press = self.clean_val(row.get("Pressure"))
         ph = self.clean_val(row.get("pH"))
         conc = self.clean_val(row.get("Concentration"))
+        has_operation = any([temp, press, ph, conc])
 
-        transport_perf = self.clean_val(row.get("Transport performance"))
-        transport_metric = self.clean_val(row.get("Transport metric"))
+        transport_metric = self.clean_val(row.get("Transport metric")) or ""
+        perf_vals = self.split_vals(row.get("Transport performance"))
 
-        sels = self.split_vals(row.get("Selectivity"))
+        sel_vals = self.split_vals(row.get("Selectivity"))
+        sel_metric = self.clean_val(row.get("Selectivity metric")) or ""
 
-        self.graph.run("""
-            MERGE (m:Material {name:$name})
-        """, name=final_material)
+        pairs = self.build_pairs(components, perf_vals, sel_vals)
 
-        create_operation = any([self.valid(temp), self.valid(press), self.valid(ph), self.valid(conc)])
-
-        if create_operation:
+        op_key = None
+        if has_operation:
+            op_key = f"{temp}|{press}|{ph}|{conc}"
             self.graph.run("""
-            CREATE (o:Operation)
-            SET o.temperature=$temp,
-                o.pressure=$press,
-                o.ph=$ph,
-                o.concentration=$conc
-            """,
-                           temp=temp,
-                           press=press,
-                           ph=ph,
-                           conc=conc)
+                MERGE (o:Operation {key:$key})
+                SET o.temperature=$temp,
+                    o.pressure=$press,
+                    o.ph=$ph,
+                    o.concentration=$conc
+            """, key=op_key, temp=temp, press=press, ph=ph, conc=conc)
 
-            self.graph.run("""
-            MATCH (m:Material {name:$mat})
-            MATCH (o:Operation {
-                temperature:$temp,
-                pressure:$press,
-                ph:$ph,
-                concentration:$conc
-            })
-            MERGE (m)-[:OPERATED_UNDER]->(o)
-            """,
-                           mat=final_material,
-                           temp=temp,
-                           press=press,
-                           ph=ph,
-                           conc=conc)
+        if tech:
+            self.graph.run("MERGE (t:Technology {name:$name})", name=tech)
 
-        if self.valid(transport_metric) and self.valid(transport_perf):
-            metric_lower = transport_metric.lower()
-            if metric_lower == "permeance":
-                label = "Permeance"
-            elif metric_lower == "flux":
-                label = "Flux"
-            else:
-                label = None  
+        for comp, perf, sel in pairs:
+            if comp:
+                self.graph.run("MERGE (c:Component {name:$name})", name=comp)
 
-            if label:
-                perf_vals = self.split_vals(transport_perf)
-                for perf_val in perf_vals:
-                    self.graph.run(f"""
-                    CREATE (p:{label} {{value:$val}})
-                    """, val=perf_val)
+            # Transport performance
+            if perf is not None:
+                self.graph.run("MERGE (p:Transport_performance {value:$val, metric:$metric})",
+                               val=perf, metric=transport_metric)
+                if has_operation:
+                    self.graph.run("""
+                        MATCH (o:Operation {key:$key})
+                        MATCH (p:Transport_performance {value:$val, metric:$metric})
+                        MERGE (o)-[:HAS_Transport_performance]->(p)
+                    """, key=op_key, val=perf, metric=transport_metric)
+                if comp:
+                    self.graph.run("""
+                        MATCH (c:Component {name:$comp})
+                        MATCH (p:Transport_performance {value:$val, metric:$metric})
+                        MERGE (p)-[:FOR_COMPONENT]->(c)
+                    """, comp=comp, val=perf, metric=transport_metric)
 
-                    if create_operation:
-                        self.graph.run(f"""
-                        MATCH (o:Operation {{
-                            temperature:$temp,
-                            pressure:$press,
-                            ph:$ph,
-                            concentration:$conc
-                        }})
-                        MATCH (p:{label} {{value:$val}})
-                        MERGE (o)-[:HAS_{label.upper()}]->(p)
-                        """,
-                                       temp=temp,
-                                       press=press,
-                                       ph=ph,
-                                       conc=conc,
-                                       val=perf_val)
-                    else:
-                        self.graph.run(f"""
-                        MATCH (m:Material {{name:$mat}})
-                        MATCH (p:{label} {{value:$val}})
-                        MERGE (m)-[:HAS_{label.upper()}]->(p)
-                        """,
-                                       mat=final_material,
-                                       val=perf_val)
-        for sel in sels:
-            self.graph.run("""
-            CREATE (s:Selectivity {value:$val})
-            """, val=sel)
+            # Selectivity
+            if sel is not None:
+                self.graph.run("MERGE (s:Selectivity {value:$val, metric:$metric})",
+                               val=sel, metric=sel_metric)
+                if has_operation:
+                    self.graph.run("""
+                        MATCH (o:Operation {key:$key})
+                        MATCH (s:Selectivity {value:$val, metric:$metric})
+                        MERGE (o)-[:HAS_SELECTIVITY]->(s)
+                    """, key=op_key, val=sel, metric=sel_metric)
+                if comp:
+                    self.graph.run("""
+                        MATCH (c:Component {name:$comp})
+                        MATCH (s:Selectivity {value:$val, metric:$metric})
+                        MERGE (s)-[:FOR_COMPONENT]->(c)
+                    """, comp=comp, val=sel, metric=sel_metric)
 
-            if create_operation:
+        for mat in materials:
+            self.graph.run("MERGE (m:Material {name:$name})", name=mat)
+
+            if tech:
                 self.graph.run("""
-                MATCH (o:Operation {
-                    temperature:$temp,
-                    pressure:$press,
-                    ph:$ph,
-                    concentration:$conc
-                })
-                MATCH (s:Selectivity {value:$val})
-                MERGE (o)-[:HAS_SELECTIVITY]->(s)
-                """,
-                               temp=temp,
-                               press=press,
-                               ph=ph,
-                               conc=conc,
-                               val=sel)
-            else:
+                    MATCH (m:Material {name:$mat})
+                    MATCH (t:Technology {name:$tech})
+                    MERGE (m)-[:USES_TECHNOLOGY]->(t)
+                """, mat=mat, tech=tech)
+
+            for comp in components:
                 self.graph.run("""
-                MATCH (m:Material {name:$mat})
-                MATCH (s:Selectivity {value:$val})
-                MERGE (m)-[:HAS_SELECTIVITY]->(s)
-                """,
-                               mat=final_material,
-                               val=sel)
+                    MATCH (m:Material {name:$mat})
+                    MATCH (c:Component {name:$comp})
+                    MERGE (m)-[:SEPARATES]->(c)
+                """, mat=mat, comp=comp)
 
-        if component:
-            self.graph.run("""
-            MERGE (c:Component {name:$comp})
-            """, comp=component)
+            if has_operation:
+                self.graph.run("""
+                    MATCH (m:Material {name:$mat})
+                    MATCH (o:Operation {key:$key})
+                    MERGE (m)-[:OPERATED_UNDER]->(o)
+                """, mat=mat, key=op_key)
+            else:
+                for perf in perf_vals:
+                    self.graph.run("""
+                        MATCH (m:Material {name:$mat})
+                        MATCH (p:Transport_performance {value:$val, metric:$metric})
+                        MERGE (m)-[:HAS_Transport_performance]->(p)
+                    """, mat=mat, val=perf, metric=transport_metric)
 
-            self.graph.run("""
-            MATCH (c:Component {name:$comp})
-            MATCH (m:Material {name:$mat})
-            MERGE (c)-[:SEPARATED_BY]->(m)
-            """,
-                           comp=component,
-                           mat=final_material)
+                for sel in sel_vals:
+                    self.graph.run("""
+                        MATCH (m:Material {name:$mat})
+                        MATCH (s:Selectivity {value:$val, metric:$metric})
+                        MERGE (m)-[:HAS_SELECTIVITY]->(s)
+                    """, mat=mat, val=sel, metric=sel_metric)
 
     def insert_all(self, df):
         for i, row in df.iterrows():
             self.insert_row(row, i)
-        print("Knowledge Graph construction completed")
+        print("Knowledge graph construction completed")
 
 
 if __name__ == "__main__":
     liquid_path = Args().liquid
     URI = "bolt://localhost:7687"
-    USER = "neo4j"
+    USER = "your_name"
     PASSWORD = "your_password"
-    EXCEL_PATH = liquid_path
-    df = pd.read_excel(EXCEL_PATH)
+
+    df = pd.read_excel(liquid_path)
 
     kg = KGBuilder(URI, USER, PASSWORD)
     kg.insert_all(df)
